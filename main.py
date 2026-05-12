@@ -101,29 +101,40 @@ def get_index_coverage(
     site_url: str,
     issue_filter: Optional[str] = None,
     start_date: Optional[datetime] = None,
-    end_date: Optional[datetime] = None
+    end_date: Optional[datetime] = None,
+    max_urls: int = 100,
 ) -> Dict[str, Any]:
-    """Get index coverage issues from Google Search Console.
-    
+    """List broken / problematic URLs on the site (soft-404, 404, server error, etc).
+
+    The Google Search Console public API has no bulk Index-Coverage endpoint, so
+    this tool enumerates URLs from registered sitemaps and runs URL Inspection
+    on each. Returns URLs whose current pageFetchState indicates a problem.
+    Each URL costs one URL Inspection quota call (~2000/day default).
+
     Args:
         site_url: The site URL as registered in Google Search Console
-        issue_filter: Filter by issue type (e.g., "SERVER_ERROR", "REDIRECT")
-        start_date: Start date for the data (defaults to 90 days ago)
-        end_date: End date for the data (defaults to yesterday)
-    
+            (e.g. "sc-domain:example.com")
+        issue_filter: Optional pageFetchState to narrow to (case-insensitive),
+            e.g. "SOFT_404", "NOT_FOUND", "SERVER_ERROR"
+        start_date: Unused; retained for backward compatibility
+        end_date: Unused; retained for backward compatibility
+        max_urls: Cap on URLs to inspect (default 100, max ~2000 before
+            URL Inspection quota exhaustion)
+
     Returns:
-        Coverage issues with counts and example URLs
+        Broken URLs with fetch state, coverage state, verdict, and last crawl.
     """
     if not start_date:
         start_date = datetime.now() - timedelta(days=90)
     if not end_date:
         end_date = datetime.now() - timedelta(days=1)
-        
+
     return get_coverage_issues(
         site_url=site_url,
         issue_filter=issue_filter,
         start_date=start_date,
-        end_date=end_date
+        end_date=end_date,
+        max_urls=max_urls,
     )
 
 @mcp.tool()
@@ -140,14 +151,24 @@ def get_sitemap_data(site_url: str) -> List[Dict[str, Any]]:
 
 @mcp.tool()
 def submit_url(site_url: str, page_url: str) -> Dict[str, Any]:
-    """Submit a URL for indexing via Google Search Console.
-    
+    """Check a URL's current indexing state. (URL submission is NOT supported.)
+
+    The Google Search Console public API does not expose a "submit for indexing"
+    endpoint for general URLs. The separate Google Indexing API only supports
+    JobPosting / BroadcastEvent structured-data pages. For all other URLs, use
+    the "Request indexing" button in the Search Console web UI.
+
+    This tool returns the URL's current inspection state plus an explicit
+    `not_supported: true` flag so callers don't mistake it for a successful
+    submission.
+
     Args:
         site_url: The site URL as registered in Google Search Console
-        page_url: The specific page URL to submit for indexing
-    
+        page_url: The specific page URL to inspect
+
     Returns:
-        Submission status and details
+        Current inspection state with `not_supported: true` and an `error`
+        message directing the caller to the web UI.
     """
     return submit_url_for_indexing(site_url, page_url)
 
@@ -185,29 +206,38 @@ def get_mobile_issues(
     site_url: str,
     issue_filter: Optional[str] = None,
     start_date: Optional[datetime] = None,
-    end_date: Optional[datetime] = None
+    end_date: Optional[datetime] = None,
+    max_urls: int = 100,
 ) -> Dict[str, Any]:
-    """Get mobile usability issues from Google Search Console.
-    
+    """List URLs with mobile-usability issues per the URL Inspection API.
+
+    The GSC Mobile Usability report has no bulk API endpoint (and was deprecated
+    by Google in December 2023). This tool enumerates URLs from registered
+    sitemaps and inspects each, returning those with a non-PASS mobile verdict.
+    Each URL costs one URL Inspection quota call.
+
     Args:
         site_url: The site URL as registered in Google Search Console
-        issue_filter: Filter by issue type (e.g., "CONTENT_TOO_WIDE", "CLICKABLE_ELEMENTS_TOO_CLOSE")
-        start_date: Start date for the data (defaults to 90 days ago)
-        end_date: End date for the data (defaults to yesterday)
-    
+        issue_filter: Optional substring (case-insensitive) to match against
+            mobile-issue messages
+        start_date: Unused; retained for backward compatibility
+        end_date: Unused; retained for backward compatibility
+        max_urls: Cap on URLs to inspect (default 100)
+
     Returns:
-        Mobile usability issues with counts and example URLs
+        URLs with mobile-usability problems, grouped by issue type.
     """
     if not start_date:
         start_date = datetime.now() - timedelta(days=90)
     if not end_date:
         end_date = datetime.now() - timedelta(days=1)
-        
+
     return get_mobile_usability_issues(
         site_url=site_url,
         issue_filter=issue_filter,
         start_date=start_date,
-        end_date=end_date
+        end_date=end_date,
+        max_urls=max_urls,
     )
 
 def main():
