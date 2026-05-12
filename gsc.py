@@ -1,11 +1,31 @@
 import os
+import gzip
 import json
-from typing import List, Dict, Any, Optional, Tuple
+import xml.etree.ElementTree as ET
+from typing import List, Dict, Any, Optional, Tuple, Callable
 from datetime import datetime, timedelta
+
+import requests
 from googleapiclient.discovery import build
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from google_auth_oauthlib.flow import InstalledAppFlow
+
+# Sitemap XML namespace (used to find <loc> tags in both urlset and sitemapindex).
+_SITEMAP_NS = {'sm': 'http://www.sitemaps.org/schemas/sitemap/0.9'}
+
+# pageFetchState / verdict values that we treat as "broken" for the coverage report.
+# Source: Google URL Inspection API reference. BLOCKED_ROBOTS_TXT may be intentional,
+# but we surface it so the user can confirm.
+BROKEN_FETCH_STATES = frozenset({
+    'SOFT_404',
+    'NOT_FOUND',
+    'ACCESS_DENIED',
+    'SERVER_ERROR',
+    'BLOCKED_4XX',
+    'INTERNAL_CRAWL_ERROR',
+    'BLOCKED_ROBOTS_TXT',
+})
 
 # Path to token and credentials files
 CREDENTIALS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'credentials.json')
@@ -207,82 +227,188 @@ def inspect_url(site_url: str, page_url: str) -> Dict[str, Any]:
     except Exception as e:
         return {'error': str(e)}
 
+def _fetch_sitemap_urls(
+    sitemap_url: str,
+    remaining: int,
+    errors: List[str],
+) -> List[str]:
+    """Fetch a sitemap XML and return its <loc> URLs. Recurses through
+    sitemap indexes. Handles .gz transparently. Returns at most `remaining` URLs.
+
+    Failures (network, SSL, parse) are appended to `errors` rather than
+    silently swallowed — earlier versions swallowed errors and produced
+    misleading "no URLs found" results on macOS Python (no CA bundle).
+    """
+    if remaining <= 0:
+        return []
+    try:
+        # requests uses certifi out of the box, which is critical on macOS where
+        # the stdlib's urllib.request can't find a CA bundle.
+        resp = requests.get(
+            sitemap_url,
+            headers={'User-Agent': 'google-search-console-mcp/1.0'},
+            timeout=20,
+            allow_redirects=True,
+        )
+        resp.raise_for_status()
+        content = resp.content
+        if sitemap_url.endswith('.gz') and not resp.headers.get('Content-Encoding'):
+            # requests auto-decodes Content-Encoding: gzip, but if a server
+            # serves a .gz file as application/octet-stream we need to decode.
+            content = gzip.decompress(content)
+        root = ET.fromstring(content)
+    except Exception as e:
+        errors.append(f'{sitemap_url}: {type(e).__name__}: {e}')
+        return []
+
+    urls: List[str] = []
+    # ElementTree tag names include the namespace, e.g. '{http://...}sitemapindex'.
+    if root.tag.endswith('sitemapindex'):
+        for sm in root.findall('sm:sitemap/sm:loc', _SITEMAP_NS):
+            if sm.text and remaining > 0:
+                nested = _fetch_sitemap_urls(sm.text.strip(), remaining, errors)
+                urls.extend(nested)
+                remaining -= len(nested)
+                if remaining <= 0:
+                    break
+    else:
+        for loc in root.findall('sm:url/sm:loc', _SITEMAP_NS):
+            if loc.text and remaining > 0:
+                urls.append(loc.text.strip())
+                remaining -= 1
+                if remaining <= 0:
+                    break
+    return urls
+
+
+def _enumerate_site_urls(
+    service: Any,
+    site_url: str,
+    max_urls: int,
+) -> Tuple[List[str], Dict[str, Any]]:
+    """Return a deduped list of URLs to inspect, sourced from the site's
+    registered sitemaps. Also returns a sources-dict whose 'errors' key
+    surfaces any per-sitemap fetch failures so callers see why a result is empty.
+    """
+    sitemaps_resp = service.sitemaps().list(siteUrl=site_url).execute()
+    sitemap_paths = [
+        s.get('path', '')
+        for s in sitemaps_resp.get('sitemap', [])
+        if s.get('path')
+    ]
+
+    seen: set = set()
+    all_urls: List[str] = []
+    errors: List[str] = []
+    for sm_path in sitemap_paths:
+        if len(all_urls) >= max_urls:
+            break
+        for u in _fetch_sitemap_urls(sm_path, max_urls - len(all_urls), errors):
+            if u in seen:
+                continue
+            seen.add(u)
+            all_urls.append(u)
+            if len(all_urls) >= max_urls:
+                break
+
+    sources: Dict[str, Any] = {
+        'sitemaps_listed': sitemap_paths,
+        'urls_enumerated': len(all_urls),
+    }
+    if errors:
+        sources['errors'] = errors
+    return all_urls, sources
+
+
 def get_coverage_issues(
     site_url: str,
     issue_filter: Optional[str] = None,
     start_date: datetime = None,
-    end_date: datetime = None
+    end_date: datetime = None,
+    max_urls: int = 100,
 ) -> Dict[str, Any]:
-    """Get index coverage issues from Google Search Console."""
+    """List URLs whose current Google-side fetch/index state indicates a problem
+    (broken link, soft-404, server error, etc.).
+
+    The public GSC API does not expose the Index Coverage report in bulk, so
+    this function enumerates URLs from the site's registered sitemap(s) and
+    runs the URL Inspection API against each. Each URL consumes one call from
+    the URL Inspection quota (~2000/day by default).
+
+    Args:
+        site_url: GSC-registered site URL (e.g. "sc-domain:example.com").
+        issue_filter: Optional pageFetchState to filter to (case-insensitive),
+            e.g. "SOFT_404", "NOT_FOUND", "SERVER_ERROR".
+        start_date, end_date: Unused; kept for backward compatibility. URL
+            Inspection returns the URL's current state regardless of date range.
+        max_urls: Hard cap on URLs to inspect (default 100). Protects the
+            URL Inspection quota for large sites.
+
+    Returns:
+        Dict with broken_urls (list), issue_breakdown (counts by fetch state),
+        checked_count, sources, and a quota note.
+    """
     try:
         service = get_service()
-        
-        # Build request body for the Index Coverage report
-        request_body = {
-            'startDate': start_date.strftime('%Y-%m-%d'),
-            'endDate': end_date.strftime('%Y-%m-%d'),
-            'dimensions': ['issue'],
-            'dataState': 'ALL'
-        }
-        
-        if issue_filter:
-            request_body['dimensionFilterGroups'] = [{
-                'filters': [{
-                    'dimension': 'issue',
-                    'operator': 'equals',
-                    'expression': issue_filter
-                }]
-            }]
-        
-        # Execute the request
-        response = service.searchanalytics().query(
-            siteUrl=site_url,
-            body=request_body
-        ).execute()
-        
-        # Process and format the response
-        rows = response.get('rows', [])
-        formatted_issues = []
-        
-        for row in rows:
-            issue_type = row.get('keys', ['UNKNOWN'])[0]
-            
-            # Get example URLs for this issue
-            examples_request = {
-                'dimensions': ['page'],
-                'dimensionFilterGroups': [{
-                    'filters': [{
-                        'dimension': 'issue',
-                        'operator': 'equals',
-                        'expression': issue_type
-                    }]
-                }],
-                'startDate': start_date.strftime('%Y-%m-%d'),
-                'endDate': end_date.strftime('%Y-%m-%d'),
-                'rowLimit': 10,
-                'dataState': 'ALL'
+        urls, source_info = _enumerate_site_urls(service, site_url, max_urls)
+
+        if not urls:
+            return {
+                'broken_urls': [],
+                'issue_breakdown': {},
+                'checked_count': 0,
+                'broken_count': 0,
+                'site_url': site_url,
+                'sources': source_info,
+                'note': (
+                    'No URLs enumerated. Register a sitemap in Search Console '
+                    '(or verify get_sitemap_data returns paths) to populate this '
+                    'report. The GSC public API has no bulk Index-Coverage endpoint, '
+                    'so this tool relies on sitemaps as its URL source.'
+                ),
             }
-            
-            examples_response = service.searchanalytics().query(
-                siteUrl=site_url,
-                body=examples_request
-            ).execute()
-            
-            example_urls = [example.get('keys', [''])[0] for example in examples_response.get('rows', [])]
-            
-            formatted_issues.append({
-                'issue_type': issue_type,
-                'count': int(row.get('clicks', 0)),  # In coverage report, clicks represent count
-                'example_urls': example_urls
+
+        filter_upper = (issue_filter or '').upper().strip() or None
+        broken: List[Dict[str, Any]] = []
+        breakdown: Dict[str, int] = {}
+
+        for url in urls:
+            insp = inspect_url(site_url, url)
+            if 'error' in insp:
+                # Skip individual failures (quota exhaustion, transient errors)
+                # rather than aborting the whole report.
+                continue
+            idx = insp.get('index_status', {})
+            fetch_state = idx.get('page_fetch', 'UNKNOWN')
+            verdict = idx.get('verdict', 'UNKNOWN')
+
+            if fetch_state not in BROKEN_FETCH_STATES and verdict != 'FAIL':
+                continue
+            if filter_upper and fetch_state != filter_upper:
+                continue
+
+            broken.append({
+                'url': url,
+                'page_fetch_state': fetch_state,
+                'coverage_state': idx.get('coverage_state', 'UNKNOWN'),
+                'verdict': verdict,
+                'last_crawl': idx.get('last_crawl', 'UNKNOWN'),
+                'indexing_state': idx.get('indexing_state', 'UNKNOWN'),
+                'robots_txt_state': idx.get('robots_txt_state', 'UNKNOWN'),
             })
-        
+            breakdown[fetch_state] = breakdown.get(fetch_state, 0) + 1
+
         return {
-            'issues': formatted_issues,
-            'total_issues': len(formatted_issues),
-            'date_range': {
-                'start_date': start_date.strftime('%Y-%m-%d'),
-                'end_date': end_date.strftime('%Y-%m-%d')
-            }
+            'broken_urls': broken,
+            'issue_breakdown': breakdown,
+            'checked_count': len(urls),
+            'broken_count': len(broken),
+            'site_url': site_url,
+            'sources': source_info,
+            'quota_note': (
+                f'Consumed ~{len(urls)} URL Inspection API calls '
+                f'(daily quota is ~2000).'
+            ),
         }
     except Exception as e:
         return {'error': str(e)}
@@ -333,23 +459,36 @@ def get_sitemaps(site_url: str) -> List[Dict[str, Any]]:
         return [{'error': str(e)}]
 
 def submit_url_for_indexing(site_url: str, page_url: str) -> Dict[str, Any]:
-    """Submit a URL for indexing via Google Search Console.
-    
-    Note: This API feature is not fully available through the public API,
-    but this function will simulate the expected behavior.
+    """Inspect a URL's current indexing status.
+
+    The Google Search Console API does NOT expose a "submit for indexing"
+    endpoint for general URLs. The separate Google Indexing API exists but
+    is restricted to JobPosting and BroadcastEvent structured-data pages and
+    requires a different OAuth scope. For all other URLs, the only way to
+    trigger a recrawl is the "Request indexing" button in the Search Console
+    web UI.
+
+    To avoid silently lying to callers, this function does NOT pretend to
+    submit anything. It returns the URL's current inspection state plus an
+    explicit `not_supported` flag so calling code can route the user to the
+    web UI.
     """
     try:
-        # Inspect the URL first to check current status
         inspection_result = inspect_url(site_url, page_url)
-        
-        # Return a simulated response (actual API doesn't fully support this)
+        index_status = inspection_result.get('index_status', {})
+
         return {
+            'not_supported': True,
             'url': page_url,
             'site': site_url,
-            'submission_status': 'SUBMITTED_FOR_INDEXING',
-            'current_status': inspection_result.get('index_status', {}).get('verdict', 'UNKNOWN'),
-            'message': 'URL submitted for indexing. It may take some time to process.',
-            'note': 'This is a simulated response as the Google Search Console API does not fully support direct indexing requests.'
+            'current_verdict': index_status.get('verdict', 'UNKNOWN'),
+            'current_coverage_state': index_status.get('coverage_state', 'UNKNOWN'),
+            'last_crawl': index_status.get('last_crawl', 'UNKNOWN'),
+            'error': (
+                'URL submission is not supported by the Google Search Console API. '
+                'Use the "Request indexing" button in the Search Console web UI '
+                'instead: https://search.google.com/search-console'
+            ),
         }
     except Exception as e:
         return {'error': str(e)}
@@ -482,78 +621,89 @@ def get_mobile_usability_issues(
     site_url: str,
     issue_filter: Optional[str] = None,
     start_date: datetime = None,
-    end_date: datetime = None
+    end_date: datetime = None,
+    max_urls: int = 100,
 ) -> Dict[str, Any]:
-    """Get mobile usability issues from Google Search Console."""
+    """List URLs with mobile-usability issues per the URL Inspection API.
+
+    The public GSC API does not expose the Mobile Usability report in bulk
+    (and as of 2024 the Mobile Usability report was deprecated in the web UI
+    as well). This function enumerates URLs from registered sitemaps and runs
+    URL Inspection on each, returning URLs whose mobileUsabilityResult verdict
+    is not PASS.
+
+    Args:
+        site_url: GSC-registered site URL.
+        issue_filter: Optional substring filter (case-insensitive) applied to
+            the inspection's mobile issue messages.
+        start_date, end_date: Unused; kept for backward compatibility.
+        max_urls: Hard cap on URLs to inspect (default 100).
+
+    Returns:
+        Dict with mobile_issue_urls, issue_breakdown, checked_count, sources.
+    """
     try:
         service = get_service()
-        
-        # Build request body for the Mobile Usability report
-        request_body = {
-            'startDate': start_date.strftime('%Y-%m-%d'),
-            'endDate': end_date.strftime('%Y-%m-%d'),
-            'dimensions': ['issue'],
-            'dataState': 'ALL'
-        }
-        
-        if issue_filter:
-            request_body['dimensionFilterGroups'] = [{
-                'filters': [{
-                    'dimension': 'issue',
-                    'operator': 'equals',
-                    'expression': issue_filter
-                }]
-            }]
-        
-        # Execute the request
-        response = service.searchanalytics().query(
-            siteUrl=site_url,
-            body=request_body
-        ).execute()
-        
-        # Process and format the response
-        rows = response.get('rows', [])
-        formatted_issues = []
-        
-        for row in rows:
-            issue_type = row.get('keys', ['UNKNOWN'])[0]
-            
-            # Get example URLs for this issue
-            examples_request = {
-                'dimensions': ['page'],
-                'dimensionFilterGroups': [{
-                    'filters': [{
-                        'dimension': 'issue',
-                        'operator': 'equals',
-                        'expression': issue_type
-                    }]
-                }],
-                'startDate': start_date.strftime('%Y-%m-%d'),
-                'endDate': end_date.strftime('%Y-%m-%d'),
-                'rowLimit': 10,
-                'dataState': 'ALL'
+        urls, source_info = _enumerate_site_urls(service, site_url, max_urls)
+
+        if not urls:
+            return {
+                'mobile_issue_urls': [],
+                'issue_breakdown': {},
+                'checked_count': 0,
+                'site_url': site_url,
+                'sources': source_info,
+                'note': (
+                    'No URLs enumerated. Register a sitemap in Search Console '
+                    'to populate this report.'
+                ),
             }
-            
-            examples_response = service.searchanalytics().query(
-                siteUrl=site_url,
-                body=examples_request
-            ).execute()
-            
-            example_urls = [example.get('keys', [''])[0] for example in examples_response.get('rows', [])]
-            
-            formatted_issues.append({
-                'issue_type': issue_type,
-                'count': int(row.get('clicks', 0)),  # In this report, clicks represent count
-                'example_urls': example_urls
+
+        filter_lower = (issue_filter or '').lower().strip() or None
+        flagged: List[Dict[str, Any]] = []
+        breakdown: Dict[str, int] = {}
+
+        for url in urls:
+            insp = inspect_url(site_url, url)
+            if 'error' in insp:
+                continue
+            mob = insp.get('mobile_usability', {})
+            verdict = mob.get('verdict', 'UNKNOWN')
+            issues = mob.get('issues', []) or []
+
+            if verdict == 'PASS' or verdict == 'UNKNOWN':
+                continue
+
+            issue_types = [i.get('issueType', 'UNKNOWN') for i in issues]
+            messages = [i.get('message', '') for i in issues]
+
+            if filter_lower and not any(filter_lower in m.lower() for m in messages):
+                continue
+
+            flagged.append({
+                'url': url,
+                'verdict': verdict,
+                'issues': issues,
             })
-        
+            for it in issue_types:
+                breakdown[it] = breakdown.get(it, 0) + 1
+
         return {
-            'issues': formatted_issues,
-            'total_issues': len(formatted_issues),
-            'date_range': {
-                'start_date': start_date.strftime('%Y-%m-%d'),
-                'end_date': end_date.strftime('%Y-%m-%d')
-            }
+            'mobile_issue_urls': flagged,
+            'issue_breakdown': breakdown,
+            'checked_count': len(urls),
+            'flagged_count': len(flagged),
+            'site_url': site_url,
+            'sources': source_info,
+            'quota_note': (
+                f'Consumed ~{len(urls)} URL Inspection API calls '
+                f'(daily quota is ~2000).'
+            ),
+            'deprecation_note': (
+                'Note: The Mobile Usability report was deprecated by Google in '
+                'December 2023. Modern audits should use Lighthouse or '
+                'PageSpeed Insights instead.'
+            ),
         }
     except Exception as e:
         return {'error': str(e)}
@@ -562,52 +712,84 @@ def get_indexed_urls(
     site_url: str,
     filter_type: Optional[str] = None,
     start_date: datetime = None,
-    end_date: datetime = None
+    end_date: datetime = None,
+    max_urls: int = 100,
 ) -> Dict[str, Any]:
-    """Get a list of indexed URLs from Google Search Console.
-    
-    filter_type can be: ALL, INDEXED, NOT_INDEXED
+    """List URLs from the site's sitemaps with their current indexing state.
+
+    The public GSC API does not expose an "indexed URLs" listing. This function
+    enumerates URLs from registered sitemaps and runs URL Inspection on each,
+    grouping them by indexing verdict.
+
+    Args:
+        site_url: GSC-registered site URL.
+        filter_type: One of "ALL" (default), "INDEXED" (verdict PASS), or
+            "NOT_INDEXED" (verdict FAIL or NEUTRAL). Case-insensitive.
+        start_date, end_date: Unused; kept for backward compatibility.
+        max_urls: Hard cap on URLs to inspect (default 100).
+
+    Returns:
+        Dict with urls (list of {url, verdict, coverage_state}), counts,
+        and sources.
     """
     try:
         service = get_service()
-        
-        # Build request body for the Index Coverage report to get pages
-        request_body = {
-            'startDate': start_date.strftime('%Y-%m-%d'),
-            'endDate': end_date.strftime('%Y-%m-%d'),
-            'dimensions': ['page'],
-            'rowLimit': 1000,
-            'dataState': 'ALL'
-        }
-        
-        if filter_type and filter_type != 'ALL':
-            # Add filter for indexed/non-indexed state
-            request_body['dimensionFilterGroups'] = [{
-                'filters': [{
-                    'dimension': 'index_state',
-                    'operator': 'equals',
-                    'expression': 'INDEXED' if filter_type == 'INDEXED' else 'NOT_INDEXED'
-                }]
-            }]
-        
-        # Execute the request
-        response = service.searchanalytics().query(
-            siteUrl=site_url,
-            body=request_body
-        ).execute()
-        
-        # Process and format the response
-        rows = response.get('rows', [])
-        urls = [row.get('keys', [''])[0] for row in rows]
-        
+        urls, source_info = _enumerate_site_urls(service, site_url, max_urls)
+
+        if not urls:
+            return {
+                'urls': [],
+                'count': 0,
+                'site_url': site_url,
+                'sources': source_info,
+                'filter': (filter_type or 'ALL').upper(),
+                'note': (
+                    'No URLs enumerated. Register a sitemap in Search Console '
+                    'to populate this report.'
+                ),
+            }
+
+        ft = (filter_type or 'ALL').upper().strip()
+        if ft not in ('ALL', 'INDEXED', 'NOT_INDEXED'):
+            return {'error': f'filter_type must be ALL, INDEXED, or NOT_INDEXED (got {filter_type!r})'}
+
+        results: List[Dict[str, Any]] = []
+        verdict_breakdown: Dict[str, int] = {}
+
+        for url in urls:
+            insp = inspect_url(site_url, url)
+            if 'error' in insp:
+                continue
+            idx = insp.get('index_status', {})
+            verdict = idx.get('verdict', 'UNKNOWN')
+
+            is_indexed = verdict == 'PASS'
+            if ft == 'INDEXED' and not is_indexed:
+                continue
+            if ft == 'NOT_INDEXED' and is_indexed:
+                continue
+
+            results.append({
+                'url': url,
+                'verdict': verdict,
+                'coverage_state': idx.get('coverage_state', 'UNKNOWN'),
+                'last_crawl': idx.get('last_crawl', 'UNKNOWN'),
+                'indexing_state': idx.get('indexing_state', 'UNKNOWN'),
+            })
+            verdict_breakdown[verdict] = verdict_breakdown.get(verdict, 0) + 1
+
         return {
-            'urls': urls,
-            'count': len(urls),
-            'date_range': {
-                'start_date': start_date.strftime('%Y-%m-%d'),
-                'end_date': end_date.strftime('%Y-%m-%d')
-            },
-            'filter': filter_type or 'ALL'
+            'urls': results,
+            'count': len(results),
+            'checked_count': len(urls),
+            'verdict_breakdown': verdict_breakdown,
+            'site_url': site_url,
+            'sources': source_info,
+            'filter': ft,
+            'quota_note': (
+                f'Consumed ~{len(urls)} URL Inspection API calls '
+                f'(daily quota is ~2000).'
+            ),
         }
     except Exception as e:
         return {'error': str(e)}
