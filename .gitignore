@@ -1,0 +1,22 @@
+# Secrets — Google OAuth client + cached user token
+credentials.json
+token.json
+
+# Virtual environments
+fresh_env/
+venv/
+.venv/
+env/
+
+# Python build / cache cruft
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+build/
+dist/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
